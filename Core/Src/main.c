@@ -22,22 +22,29 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 
-typedef struct buffer_t {
+typedef struct {
 	uint16_t* data;
 	size_t head;
-};
+	size_t capacity;
+} buffer_t;
 
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-#define BUFFER_SIZE 4096
+#define ADC_BUFFER_SIZE 2048
+#define UART_BUFFER_SIZE 100
+#define ADC_SAMPLE_PERIOD_US 1
 
 /* USER CODE END PD */
 
@@ -53,14 +60,17 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
-static uint16_t adc_buffer_data[BUFFER_SIZE] = {0};
+static uint16_t adc_buffer_data[ADC_BUFFER_SIZE];
 
 static buffer_t adc_buffer = {
 	.data = adc_buffer_data,
-	.head = 0
+	.head = 0,
+	.capacity = ADC_BUFFER_SIZE
 };
 
 static uint16_t adc_value = 0;
+
+static uint8_t uart_transmit_buffer[UART_BUFFER_SIZE];
 
 /* USER CODE END PV */
 
@@ -71,8 +81,68 @@ static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 
-static void add_value_to_buffer(uint16_t value) {
-	a
+static void add_value_to_buffer(buffer_t* buffer, uint16_t value) {
+	buffer->data[buffer->head] = value;
+	buffer->head = (buffer->head + 1) % buffer->capacity;
+}
+
+static void dump_buffer_data_to_uart(buffer_t* buffer) {
+	for (size_t i = 0; i < buffer->capacity; i++) {
+		size_t current_index = (i + buffer->head) % buffer->capacity;
+
+		size_t msg_size = snprintf((char*)uart_transmit_buffer, UART_BUFFER_SIZE, "Data at index %d: %d", current_index, buffer->data[current_index]);
+		HAL_UART_Transmit(&huart2, uart_transmit_buffer, msg_size, 1000);
+	}
+}
+
+static void get_min_max(buffer_t* buffer, uint16_t* out_min, uint16_t* out_max) {
+	uint16_t min = 0xFFFF;
+	uint16_t max = 0;
+
+	for (size_t i = 0; i < buffer->capacity; i++) {
+		if (buffer->data[i] < min) min = buffer->data[i];
+
+		if (buffer->data[i] > max) max = buffer->data[i];
+	}
+
+	*out_min = min;
+	*out_max = max;
+}
+
+static size_t calculate_frequency(buffer_t* buffer) {
+	uint16_t min, max;
+
+	get_min_max(buffer, &min, &max);
+
+	uint16_t minimal_difference = (max - min) / 2;
+
+	bool dir_up = true;
+//	size_t samples_at_prev_up = 0;
+	size_t cycles = 0;
+
+	for (size_t i = 0; i < buffer->capacity; i++) {
+		size_t current_index = (i + buffer->head) % buffer->capacity;
+
+		uint16_t cur_value = buffer->data[current_index];
+
+		if (dir_up) {
+			if (cur_value > min + minimal_difference) {
+				dir_up = false;
+			}
+
+		} else {
+			if (cur_value < max - minimal_difference) {
+				dir_up = true;
+				cycles++;
+
+//				out_smpls_bfr[out_size] = i - samples_at_prev_up;
+
+//				samples_at_prev_up = i;
+			}
+		}
+	};
+
+	return cycles;
 }
 
 /* USER CODE END PFP */
@@ -84,8 +154,10 @@ static void add_value_to_buffer(uint16_t value) {
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
 {
-	if (hadc == hadc1) {
+	if (hadc == &hadc1) {
 		adc_value = HAL_ADC_GetValue(&hadc1);
+
+		add_value_to_buffer(&adc_buffer, adc_value);
 	}
 }
 
@@ -129,9 +201,18 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+
   while (1)
   {
     /* USER CODE END WHILE */
+	  size_t cycles = calculate_frequency(&adc_buffer);
+
+	  uint32_t freq_kHz = (cycles * 1000)/(adc_buffer.capacity * ADC_SAMPLE_PERIOD_US);
+
+	  size_t msg_size = snprintf((char*)uart_transmit_buffer, UART_BUFFER_SIZE, "Frequency: %lu kHz\n\r", freq_kHz);
+	  HAL_UART_Transmit(&huart2, uart_transmit_buffer, msg_size, 1000);
+
+	  HAL_Delay(1000);
 
     /* USER CODE BEGIN 3 */
   }
@@ -259,7 +340,7 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
   huart2.Init.BaudRate = 115200;
-  huart2.Init.WordLength = UART_WORDLENGTH_7B;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;
   huart2.Init.Mode = UART_MODE_TX_RX;
